@@ -9,6 +9,7 @@ Supports three optimization strategies:
 
 from __future__ import annotations
 
+import logging
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -20,6 +21,8 @@ from uvfit.forward_model import ForwardModel
 from uvfit.likelihood import VisibilityLikelihood
 from uvfit.nufft import NUFFTEngine
 from uvfit.uvdataset import UVDataset
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -364,9 +367,38 @@ class Fitter:
                         continue
 
                     enough_steps = total_steps > tau_factor * np.max(tau)
-                    tau_stable = np.all(
-                        np.abs(tau - old_tau) / old_tau < tau_rtol
-                    )
+                    if np.all(np.isfinite(old_tau)) and np.all(old_tau > 0.0):
+                        tau_stable = bool(
+                            np.all(np.abs(tau - old_tau) / old_tau < tau_rtol)
+                        )
+                    else:
+                        tau_stable = False
+
+                    # Prior-wall pressure on the last chunk (helps diagnose
+                    # truncated / too-tight box priors before wasting full max_steps).
+                    n_tail = min(chunk, total_steps)
+                    tail = sampler.get_chain()[-n_tail:].reshape(-1, n_dim)
+                    for j, name in enumerate(param_names):
+                        if name not in bounds:
+                            continue
+                        lo, hi = bounds[name]
+                        w = hi - lo
+                        if w <= 0.0:
+                            continue
+                        frac_lo = float(np.mean(tail[:, j] <= lo + 0.05 * w))
+                        frac_hi = float(np.mean(tail[:, j] >= hi - 0.05 * w))
+                        if max(frac_lo, frac_hi) > 0.25:
+                            _log.warning(
+                                "emcee: strong prior-wall pressure on %r "
+                                "(last %d steps): frac_near_lo=%.2f frac_near_hi=%.2f "
+                                "bounds=(%g, %g) — widen priors or fix seeds.",
+                                name,
+                                n_tail,
+                                frac_lo,
+                                frac_hi,
+                                lo,
+                                hi,
+                            )
 
                     if enough_steps and tau_stable:
                         did_converge = True
