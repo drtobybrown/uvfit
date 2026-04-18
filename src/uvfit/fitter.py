@@ -113,11 +113,11 @@ class Fitter:
             else None
         )
 
-        # Degrid: cube + (u, v) → model visibilities
+        # Degrid: cube + per-channel (u_m nu/c, v_m nu/c) → model visibilities
         model_vis = self.engine.degrid(
             cube=cube,
-            u=self.uvdata.u,
-            v=self.uvdata.v,
+            u_m=self.uvdata.u_m,
+            v_m=self.uvdata.v_m,
             freqs=self.uvdata.freqs,
             phase_shift_arcsec=phase_shift,
         )

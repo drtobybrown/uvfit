@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Synthetic-only policy
+# ----------------------
+# Automated CI MUST NOT depend on KILOGAS DR1 .npz files or real ALMA
+# MS. All tests under tests/ generate their inputs in-memory (see
+# tests/conftest.py and tests/test_wideband_trace.py).
+
 jobs:
   test:
     name: Test - ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -14,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11"]
+        python-version: ["3.9", "3.11"]
 
     steps:
       - name: Checkout

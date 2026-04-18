@@ -36,8 +36,8 @@ from uvfit import UVDataset, TemplateCubeModel, Fitter
 # Create a toy Gaussian cube
 cube = ...  # shape (n_chan, ny, nx)
 
-# Mock visibility data
-uvdata = UVDataset.from_mock(u=u, v=v, vis=vis, weights=weights, freqs=freqs)
+# Mock visibility data (metres baselines + Hz frequencies; single canonical schema)
+uvdata = UVDataset.from_mock(u_m=u_m, v_m=v_m, vis=vis, weights=weights, freqs=freqs)
 
 # Set up a template model and fit
 model = TemplateCubeModel(template_cube=cube, cell_size=0.5)
@@ -50,10 +50,15 @@ print(result)
 ## Architecture and approach
 
 ```
-Parameters → ForwardModel → 3D Cube → NUFFT → Model Visibilities → χ² → Optimizer
-                                         ↑
-                                    UVDataset (u, v, freqs)
+Parameters → ForwardModel → 3D Cube → NUFFT(per-channel ν) → Model Visibilities → χ² → Optimizer
+                                                 ↑
+                                    UVDataset (u_m, v_m, freqs)
 ```
+
+Baselines are stored in metres and frequencies in Hz.  The NUFFT applies
+the physically correct per-channel scaling
+`(u_λ, v_λ)_c = (u_m, v_m) · ν_c / c` inside `NUFFTEngine.degrid` — no
+single reference frequency is used.
 
 **Pipeline:** A **ForwardModel** turns parameters into a 3D image cube `(n_chan, ny, nx)`. The cube is transformed to the Fourier domain via a **NUFFT** and sampled at the observed (u, v) and frequencies; the result is compared to the **UVDataset** with a χ² likelihood. An **Optimizer** (e.g. L-BFGS-B or emcee) updates the parameters. All comparison is done in visibility space, so the data are never imaged and the fit is not affected by imaging artifacts or noise correlations.
 
@@ -91,13 +96,14 @@ Parameters → ForwardModel → 3D Cube → NUFFT → Model Visibilities → χ�
    `dy_pix = dy / cell_size_arcsec`.  
    So a positive `dx` moves the template to the right (positive x in pixel space).
 
-3. **3D sub-pixel shift**  
-   The template is shifted with `scipy.ndimage.shift` in the order **channel, then y, then x**:
-   - **`shift=[dv, dy_pix, dx_pix]`** — first axis is channel (velocity), second is y, third is x.
-   - **`order=3`** — cubic interpolation for sub-pixel accuracy.
-   - **`mode='constant', cval=0.0`** — outside the original grid the cube is filled with zero.
-
-   So the model is the **same template**, shifted in position and velocity with no resizing or convolution.
+3. **Velocity shift (`dv`) and spatial shift (`dx, dy`)**  
+   The spectral axis is shifted in image space with `scipy.ndimage.shift`
+   using cubic interpolation (`order=3`, `mode='constant', cval=0.0`),
+   while the **spatial shifts (`dx, dy`) are applied in the Fourier
+   domain** by the `NUFFTEngine` via a per-channel phase ramp
+   `exp(-2πi(u_λ Δl + v_λ Δm))`. This preserves high-spatial-frequency
+   information and exactly matches the `KinMSModel` convention so that
+   `dx, dy` mean the same thing across forward models.
 
 4. **Flux scaling**  
    The shifted cube is multiplied by `flux_scale`. So the output is  

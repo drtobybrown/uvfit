@@ -1,17 +1,37 @@
-"""
-UVDataset — container for interferometric visibility data.
+"""UVDataset — container for interferometric visibility data.
 
-Wraps u, v coordinates, complex visibilities, weights, and frequency axis
-with convenience constructors for xradio and raw arrays.
+Canonical schema (single, no compat shims):
+
+- ``u_m``, ``v_m`` : baselines in **metres** (per row, frequency-independent)
+- ``freqs``        : channel centre frequencies in **Hz**
+- ``vis_data``     : complex visibilities, shape ``(n_baseline, n_chan)``
+- ``weights``      : statistical weights (1 / variance), shape ``(n_baseline, n_chan)``
+
+Per-channel spatial frequencies are derived on demand as
+``(u_m, v_m) * nu_c / c`` in :meth:`u_lambda` / :meth:`v_lambda` and
+directly inside :class:`~uvfit.nufft.NUFFTEngine`.
+
+Precision contract (Plan Section D): ``u_m, v_m, weights`` are stored as
+``float32`` and ``vis_data`` as ``complex64`` by default; ``freqs`` is
+kept in ``float64`` (short vector, ~1e11 Hz magnitude) and used for
+scalar unit conversions inside the hot loop. ``precision="double"``
+is available for debugging only.
+
+The constructor enforces this strictly: passing ``numpy.ndarray``
+with the wrong dtype raises :class:`TypeError` so that silent float64
+upcasts cannot leak into the hot loop. :meth:`UVDataset.from_mock` /
+:meth:`UVDataset.from_xradio` are the supported "cast once at the
+boundary" entry points.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 
+_C_LIGHT_MPS = 299_792_458.0  # exact SI; kept in float64 for scalar use
 
 _PRECISION_DTYPES = {
     "single": (np.float32, np.complex64),
@@ -21,32 +41,29 @@ _PRECISION_DTYPES = {
 
 @dataclass
 class UVDataset:
-    """
-    Container for interferometric visibility data.
+    """Interferometric visibility data in the canonical metres + Hz schema.
 
-    Attributes
+    Parameters
     ----------
-    u : ndarray, shape (n_baseline,)
-        u-coordinates in wavelengths (λ).
-    v : ndarray, shape (n_baseline,)
-        v-coordinates in wavelengths (λ).
-    vis_data : ndarray, shape (n_baseline, n_chan), complex
+    u_m, v_m : array-like, shape ``(n_baseline,)``
+        Baseline components in metres.
+    vis_data : array-like, shape ``(n_baseline, n_chan)``, complex
         Observed visibilities.
-    weights : ndarray, shape (n_baseline, n_chan)
-        Statistical weights (1/σ²).
-    freqs : ndarray, shape (n_chan,)
-        Channel frequencies in Hz.
-    precision : str
-        ``"single"`` for float32/complex64, ``"double"`` (default) for
-        float64/complex128.
+    weights : array-like, shape ``(n_baseline, n_chan)``
+        Statistical weights (1 / variance).
+    freqs : array-like, shape ``(n_chan,)``
+        Channel centre frequencies in Hz.
+    precision : str, optional
+        ``"single"`` (default): float32 / complex64. ``"double"``:
+        float64 / complex128 (debug only).
     """
 
-    u: np.ndarray
-    v: np.ndarray
+    u_m: np.ndarray
+    v_m: np.ndarray
     vis_data: np.ndarray
     weights: np.ndarray
     freqs: np.ndarray
-    precision: str = "double"
+    precision: str = "single"
 
     def __post_init__(self) -> None:
         if self.precision not in _PRECISION_DTYPES:
@@ -54,18 +71,24 @@ class UVDataset:
                 f"precision must be 'single' or 'double', got {self.precision!r}"
             )
         fdtype, cdtype = _PRECISION_DTYPES[self.precision]
-        self.u = np.asarray(self.u, dtype=fdtype)
-        self.v = np.asarray(self.v, dtype=fdtype)
-        self.vis_data = np.asarray(self.vis_data, dtype=cdtype)
-        self.weights = np.asarray(self.weights, dtype=fdtype)
-        self.freqs = np.asarray(self.freqs, dtype=np.float64)
 
-        # Basic shape validation
-        n_bl = self.u.shape[0]
+        # Strict dtype contract (Plan Section D): callers must cast once at
+        # the boundary — we refuse silent casting here so that hidden float64
+        # arrays cannot creep into the likelihood hot loop and blow up memory.
+        self.u_m = self._require_array("u_m", self.u_m, fdtype)
+        self.v_m = self._require_array("v_m", self.v_m, fdtype)
+        self.vis_data = self._require_array("vis_data", self.vis_data, cdtype)
+        self.weights = self._require_array("weights", self.weights, fdtype)
+        # freqs is a short 1-D vector whose magnitude reaches ~1e11 Hz and
+        # feeds every per-channel conversion; keep it in float64 for stable
+        # scalar arithmetic (cast-on-use inside NUFFTEngine).
+        self.freqs = self._require_array("freqs", self.freqs, np.float64)
+
+        n_bl = self.u_m.shape[0]
         n_ch = self.freqs.shape[0]
-        if self.v.shape[0] != n_bl:
+        if self.v_m.shape[0] != n_bl:
             raise ValueError(
-                f"u and v must have same length, got {n_bl} and {self.v.shape[0]}"
+                f"u_m and v_m must have same length, got {n_bl} and {self.v_m.shape[0]}"
             )
         if self.vis_data.shape != (n_bl, n_ch):
             raise ValueError(
@@ -78,13 +101,50 @@ class UVDataset:
                 f"(n_baseline={n_bl}, n_chan={n_ch})"
             )
 
+    @staticmethod
+    def _require_array(name: str, arr, expected_dtype) -> np.ndarray:
+        """Return ``arr`` unchanged when its dtype matches ``expected_dtype``.
+
+        Lists / tuples / 0-d Python objects (``None`` excluded) are accepted
+        and coerced once — that is the "cast once at the boundary" escape
+        hatch for small constants and literal inputs. Real ndarrays with a
+        non-matching dtype raise a ``TypeError`` so upstream callers are
+        forced to cast on the outside rather than silently paying the
+        conversion every ingest.
+        """
+        if arr is None:
+            raise TypeError(f"{name} is required (got None)")
+        if isinstance(arr, np.ndarray):
+            if arr.dtype != expected_dtype:
+                raise TypeError(
+                    f"{name} must be {np.dtype(expected_dtype).name}, got "
+                    f"{arr.dtype.name}. Cast once at the boundary "
+                    f"(e.g. arr.astype(np.{np.dtype(expected_dtype).name}))."
+                )
+            return arr
+        return np.asarray(arr, dtype=expected_dtype)
+
+    # ------------------------------------------------------------------
+    # Convenience views
+    # ------------------------------------------------------------------
+
     @property
     def n_baseline(self) -> int:
-        return self.u.shape[0]
+        return int(self.u_m.shape[0])
 
     @property
     def n_chan(self) -> int:
-        return self.freqs.shape[0]
+        return int(self.freqs.shape[0])
+
+    def u_lambda(self) -> np.ndarray:
+        """Per-channel u in wavelengths, shape ``(n_baseline, n_chan)``."""
+        scale = (self.freqs / _C_LIGHT_MPS).astype(self.u_m.dtype)
+        return self.u_m[:, None] * scale[None, :]
+
+    def v_lambda(self) -> np.ndarray:
+        """Per-channel v in wavelengths, shape ``(n_baseline, n_chan)``."""
+        scale = (self.freqs / _C_LIGHT_MPS).astype(self.v_m.dtype)
+        return self.v_m[:, None] * scale[None, :]
 
     # ------------------------------------------------------------------
     # Constructors
@@ -93,68 +153,48 @@ class UVDataset:
     @classmethod
     def from_mock(
         cls,
-        u: np.ndarray,
-        v: np.ndarray,
+        u_m: np.ndarray,
+        v_m: np.ndarray,
         vis: np.ndarray,
         weights: np.ndarray,
         freqs: np.ndarray,
-    ) -> UVDataset:
-        """
-        Construct from raw NumPy arrays (for testing / mock data).
+        *,
+        precision: str = "single",
+    ) -> "UVDataset":
+        """Construct from raw NumPy arrays (tests, synthetic data).
 
-        Parameters
-        ----------
-        u, v : array-like, shape (n_baseline,)
-        vis : array-like, shape (n_baseline, n_chan), complex
-        weights : array-like, shape (n_baseline, n_chan)
-        freqs : array-like, shape (n_chan,)
+        Inputs are cast to the precision contract here (the "boundary");
+        the resulting :class:`UVDataset` honours the strict dtype check
+        downstream.
         """
-        return cls(u=u, v=v, vis_data=vis, weights=weights, freqs=freqs)
+        fdtype, cdtype = _PRECISION_DTYPES[precision]
+        return cls(
+            u_m=np.asarray(u_m, dtype=fdtype),
+            v_m=np.asarray(v_m, dtype=fdtype),
+            vis_data=np.asarray(vis, dtype=cdtype),
+            weights=np.asarray(weights, dtype=fdtype),
+            freqs=np.asarray(freqs, dtype=np.float64),
+            precision=precision,
+        )
 
     @classmethod
-    def from_xradio(cls, xds) -> UVDataset:
+    def from_xradio(cls, xds, *, precision: str = "single") -> "UVDataset":
+        """Construct from an xradio (MSv4) xarray Dataset.
+
+        ``UVW`` is taken in metres and stored as such; channel frequencies
+        in Hz. No conversion to wavelengths is performed here — that now
+        happens per-channel inside :class:`~uvfit.nufft.NUFFTEngine`.
         """
-        Construct from an xradio-compatible xarray Dataset.
-
-        Expects the MSv4 schema with data variables:
-        - VISIBILITY (complex): shape (..., baseline, chan, pol)
-        - UVW: shape (..., baseline, 3) in metres
-        - WEIGHT: shape (..., baseline, chan, pol)
-
-        Parameters
-        ----------
-        xds : xarray.Dataset
-            An xradio MSv4-schema Dataset.
-
-        Returns
-        -------
-        UVDataset
-
-        Notes
-        -----
-        This is a thin adapter. For production use, the user should
-        pre-select the desired spectral window and polarization.
-        """
+        fdtype, cdtype = _PRECISION_DTYPES[precision]
         try:
-            # Extract UVW coordinates (metres)
-            uvw = xds["UVW"].values  # (time, baseline, 3)
+            uvw = xds["UVW"].values
             if uvw.ndim == 3:
-                uvw = uvw.reshape(-1, 3)  # flatten time axis
+                uvw = uvw.reshape(-1, 3)
             u_m = uvw[:, 0]
             v_m = uvw[:, 1]
 
-            # Frequencies
-            freqs = xds.coords["frequency"].values  # Hz
+            freqs = xds.coords["frequency"].values
 
-            # Convert u, v from metres to wavelengths at reference freq
-            import astropy.constants as const
-
-            ref_freq = freqs[np.size(freqs) // 2]
-            wavelength = const.c.value / ref_freq
-            u_lam = u_m / wavelength
-            v_lam = v_m / wavelength
-
-            # Visibilities — take first polarization
             vis = xds["VISIBILITY"].values
             while vis.ndim > 2:
                 if vis.shape[-1] <= 4:
@@ -162,7 +202,6 @@ class UVDataset:
                 else:
                     vis = vis[0]
 
-            # Weights
             wgt = xds["WEIGHT"].values
             while wgt.ndim > 2:
                 if wgt.shape[-1] <= 4:
@@ -170,8 +209,15 @@ class UVDataset:
                 else:
                     wgt = wgt[0]
 
-            return cls(u=u_lam, v=v_lam, vis_data=vis, weights=wgt, freqs=freqs)
-
+            # Boundary cast to the precision contract.
+            return cls(
+                u_m=np.asarray(u_m, dtype=fdtype),
+                v_m=np.asarray(v_m, dtype=fdtype),
+                vis_data=np.asarray(vis, dtype=cdtype),
+                weights=np.asarray(wgt, dtype=fdtype),
+                freqs=np.asarray(freqs, dtype=np.float64),
+                precision=precision,
+            )
         except KeyError as e:
             raise ValueError(
                 f"xarray Dataset does not contain expected MSv4 variable: {e}"

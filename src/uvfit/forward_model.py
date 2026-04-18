@@ -92,8 +92,19 @@ class TemplateCubeModel(ForwardModel):
         template_cube: np.ndarray,
         cell_size_arcsec: float,
         channel_width_kms: float = 1.0,
+        precision: str = "single",
     ):
-        self._template = np.array(template_cube, dtype=np.float64)
+        if precision == "single":
+            self._out_dtype = np.float32
+        elif precision == "double":
+            self._out_dtype = np.float64
+        else:
+            raise ValueError(
+                f"precision must be 'single' or 'double', got {precision!r}"
+            )
+        # Store the template at the engine precision so the forward path
+        # does not silently upcast inside the hot loop.
+        self._template = np.asarray(template_cube, dtype=self._out_dtype)
         self._cell_size = float(cell_size_arcsec)
         self._channel_width = float(channel_width_kms)
 
@@ -129,12 +140,9 @@ class TemplateCubeModel(ForwardModel):
         return self._cell_size
 
     def generate_cube(self, params: dict[str, float]) -> np.ndarray:
-        # Spatial shifts (dx, dy) are applied in the NUFFT via Fourier phase ramp
-        # to preserve high-frequency information (super-resolution).
         dv = params.get("dv", 0.0)
         flux_scale = params.get("flux_scale", 1.0)
 
-        # Only spectral shift in image space; (dx, dy) handled in degrid
         dx_pix, dy_pix = 0.0, 0.0
         shifted = ndshift(
             self._template,
@@ -144,7 +152,7 @@ class TemplateCubeModel(ForwardModel):
             cval=0.0,
         )
 
-        return shifted * flux_scale
+        return (shifted * flux_scale).astype(self._out_dtype, copy=False)
 
 
 class KinMSModel(ForwardModel):
@@ -185,8 +193,12 @@ class KinMSModel(ForwardModel):
         velprof: Any = None,
         sbrad: Any = None,
         velrad: Any = None,
-        precision: str = "double",
+        precision: str = "single",
     ):
+        if precision not in ("single", "double"):
+            raise ValueError(
+                f"precision must be 'single' or 'double', got {precision!r}"
+            )
         self._xs = xs
         self._ys = ys
         self._vs = vs
@@ -200,11 +212,17 @@ class KinMSModel(ForwardModel):
 
     @property
     def param_names(self) -> list[str]:
-        return ["inc", "pa", "flux", "vsys", "gas_sigma"]
+        # ``dx, dy`` are phase-centre offsets (arcsec) applied as a Fourier
+        # phase ramp inside :class:`~uvfit.nufft.NUFFTEngine` via
+        # :class:`~uvfit.fitter.Fitter`.  They are *always* fittable so
+        # that the MCMC can absorb residual pre-fit centroid bias.
+        return ["dx", "dy", "inc", "pa", "flux", "vsys", "gas_sigma"]
 
     @property
     def default_params(self) -> dict[str, float]:
         return {
+            "dx": 0.0,
+            "dy": 0.0,
             "inc": 60.0,
             "pa": 0.0,
             "flux": 1.0,
@@ -214,7 +232,10 @@ class KinMSModel(ForwardModel):
 
     @property
     def bounds(self) -> dict[str, tuple[float, float]]:
+        half_fov = 0.5 * self._xs * self._cell_size_arcsec
         return {
+            "dx": (-half_fov, half_fov),
+            "dy": (-half_fov, half_fov),
             "inc": (0.0, 90.0),
             "pa": (-180.0, 180.0),
             "flux": (0.01, 1000.0),
@@ -352,7 +373,7 @@ class gNFWKinMSModel(KinMSModel):
         channel_width_kms: float,
         sbprof: Any = None,
         sbrad: Any = None,
-        precision: str = "double",
+        precision: str = "single",
     ):
         self._vmax = float(vmax)
         self._r_scale = float(r_scale)
@@ -371,7 +392,7 @@ class gNFWKinMSModel(KinMSModel):
 
     @property
     def param_names(self) -> list[str]:
-        return ["inc", "pa", "flux", "vsys", "gas_sigma", "gamma"]
+        return ["dx", "dy", "inc", "pa", "flux", "vsys", "gas_sigma", "gamma"]
 
     @property
     def default_params(self) -> dict[str, float]:

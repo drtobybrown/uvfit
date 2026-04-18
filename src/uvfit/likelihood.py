@@ -65,8 +65,13 @@ class VisibilityLikelihood:
         chi2 : float
         """
         residual = observed_vis - model_vis
-        scaled_weights = weights * self._weight_scale_factor
-        return float(np.sum(scaled_weights * np.abs(residual) ** 2))
+        # ``|residual|**2`` promotes to the complex input dtype; take the
+        # magnitude in its native dtype then sum in float64 to avoid the
+        # ~1e-4 bias observed on ~5e6-residual datasets in single precision.
+        sq = (residual.real.astype(residual.real.dtype, copy=False) ** 2
+              + residual.imag.astype(residual.imag.dtype, copy=False) ** 2)
+        terms = weights * sq
+        return float(np.asarray(terms).sum(dtype=np.float64) * self._weight_scale_factor)
 
     def reduced_chi_squared(
         self,
