@@ -348,12 +348,17 @@ class gNFWKinMSModel(KinMSModel):
     recomputed at every likelihood evaluation.  gamma = 0 corresponds to a
     flat core and gamma = 1 to a classical NFW cusp.
 
+    ``vmax`` (peak circular speed, km/s) and ``r_scale`` (arcsec) are **free**
+    MCMC parameters unless a caller (e.g. bounded wrapper) fixes them by
+    collapsing bounds. Constructor ``vmax`` / ``r_scale`` supply defaults and
+    typical initial values for optimizers.
+
     Parameters
     ----------
     vmax : float
-        Peak circular velocity (km/s), held fixed.
+        Initial / default peak circular velocity (km/s).
     r_scale : float
-        Scale radius (arcsec), held fixed.
+        Initial / default scale radius (arcsec).
     radius : array_like
         Radial sampling grid (arcsec) for the velocity and SB profiles.
     xs, ys, vs, cell_size_arcsec, channel_width_kms, sbprof, sbrad, precision
@@ -392,23 +397,33 @@ class gNFWKinMSModel(KinMSModel):
 
     @property
     def param_names(self) -> list[str]:
-        return ["dx", "dy", "inc", "pa", "flux", "vsys", "gas_sigma", "gamma"]
+        return [
+            "dx", "dy", "inc", "pa", "flux", "vsys", "gas_sigma", "gamma",
+            "vmax", "r_scale",
+        ]
 
     @property
     def default_params(self) -> dict[str, float]:
         base = super().default_params
         base["gamma"] = 0.5
+        base["vmax"] = self._vmax
+        base["r_scale"] = self._r_scale
         return base
 
     @property
     def bounds(self) -> dict[str, tuple[float, float]]:
         base = super().bounds
         base["gamma"] = (0.0, 2.0)
+        # Wide defaults; callers (e.g. uvkin empirical bounds) should override.
+        base["vmax"] = (1.0, 2000.0)
+        base["r_scale"] = (1e-3, 200.0)
         return base
 
     def generate_cube(self, params: dict[str, float]) -> np.ndarray:
-        gamma = params.get("gamma", 0.5)
+        gamma = float(params.get("gamma", 0.5))
+        vmax = float(params.get("vmax", self._vmax))
+        r_scale = float(params.get("r_scale", self._r_scale))
         self._velprof = gnfw_circular_velocity(
-            self._radius, self._vmax, self._r_scale, gamma,
+            self._radius, vmax, r_scale, gamma,
         )
         return super().generate_cube(params)

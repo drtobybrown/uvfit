@@ -25,6 +25,43 @@ from uvfit.uvdataset import UVDataset
 _log = logging.getLogger(__name__)
 
 
+def _emcee_initial_positions(
+    p0: np.ndarray,
+    param_names: list[str],
+    bounds: dict[str, tuple[float, float]],
+    n_walkers: int,
+    rng: np.random.Generator,
+    ball_fraction: float,
+) -> np.ndarray:
+    """
+    Gaussian ball around *p0* per dimension, scaled by box width × ball_fraction.
+
+    Walkers are clipped slightly inside ``(lo, hi)`` so flat box priors are not
+    immediately -inf.
+    """
+    n_dim = len(param_names)
+    pos = np.empty((n_walkers, n_dim), dtype=np.float64)
+    eps = 1e-7
+    for j, name in enumerate(param_names):
+        center = float(p0[j])
+        if name in bounds:
+            lo, hi = (float(bounds[name][0]), float(bounds[name][1]))
+            span = hi - lo
+            if span > 0.0 and ball_fraction > 0.0:
+                scale = ball_fraction * span
+            else:
+                scale = 1e-4 * max(abs(center), 1.0)
+            row = center + scale * rng.standard_normal(n_walkers)
+            if span > 0.0:
+                margin = eps * span
+                row = np.clip(row, lo + margin, hi - margin)
+        else:
+            scale = 1e-4 * max(abs(center), 1.0)
+            row = center + scale * rng.standard_normal(n_walkers)
+        pos[:, j] = row
+    return pos
+
+
 @dataclass
 class FitResult:
     """
@@ -176,6 +213,7 @@ class Fitter:
         n_steps: int = 500,
         n_burn: int = 100,
         n_processes: int = 1,
+        initial_ball_fraction: float = 1e-4,
         # Tau-based convergence (emcee only)
         converge: bool = False,
         check_interval: int = 500,
@@ -207,6 +245,11 @@ class Fitter:
             Burn-in steps to discard when *converge* is False (emcee only).
         n_processes : int
             Parallel processes for walker evaluation (emcee only).
+        initial_ball_fraction : float
+            For emcee, Gaussian spread of initial walkers around *initial_params*
+            as a fraction of each parameter's box width ``(hi - lo)`` when that
+            bound exists and has positive width. Default ``1e-4`` recovers the
+            legacy tiny ball; increase (e.g. ``0.05``) for coarser exploration.
         converge : bool
             If True, run emcee until the integrated autocorrelation time
             (tau) stabilises, ignoring *n_steps* and *n_burn*.
@@ -237,6 +280,7 @@ class Fitter:
                 p0, param_names, bounds, priors,
                 n_walkers=n_walkers, n_steps=n_steps, n_burn=n_burn,
                 n_processes=n_processes,
+                initial_ball_fraction=initial_ball_fraction,
                 converge=converge,
                 check_interval=check_interval,
                 tau_factor=tau_factor,
@@ -298,6 +342,7 @@ class Fitter:
         n_steps: int = 500,
         n_burn: int = 100,
         n_processes: int = 1,
+        initial_ball_fraction: float = 1e-4,
         converge: bool = False,
         check_interval: int = 500,
         tau_factor: float = 50.0,
@@ -329,7 +374,13 @@ class Fitter:
         n_dim = len(param_names)
 
         rng = kwargs.pop("rng", np.random.default_rng(42))
-        pos = p0 + 1e-4 * rng.standard_normal((n_walkers, n_dim))
+        pos = _emcee_initial_positions(
+            p0, param_names, bounds, n_walkers, rng, initial_ball_fraction,
+        )
+        _log.info(
+            "emcee initial ball: fraction of box width per dim = %g",
+            initial_ball_fraction,
+        )
 
         pool = None
         if n_processes > 1:
